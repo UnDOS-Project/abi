@@ -1,11 +1,13 @@
 """Focused regression coverage for public scalar aliases in syscall generation."""
 
 from pathlib import Path
+import json
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from zipfile import ZipFile
 
 ABI = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ABI / "tools"))
@@ -532,6 +534,62 @@ uint32_t probe(void) {
             input=source, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(0, result.returncode, result.stdout)
         self.assertNotIn("{}", macro.split("#else")[1])
+
+
+class ReleaseArchiveTests(unittest.TestCase):
+    def test_release_archives_contain_matching_generated_and_shared_sources(self):
+        with tempfile.TemporaryDirectory(prefix="undos-abi-release-test-") as directory:
+            root = Path(directory)
+            output = root / "dist"
+            generate = [sys.executable, str(ABI / "tools/create-syscalls.py"),
+                        str(ABI / "IDL/syscalls.txt"),
+                        str(root / "generated/include/undos/syscalls"),
+                        str(root / "generated/include"),
+                        str(root / "generated/kernel/syscalls")]
+            subprocess.run(generate, check=True, stdout=subprocess.DEVNULL)
+            package = [sys.executable, str(ABI / "tools/package-release.py"),
+                       str(output), "--version", "v-test", "--revision", "test-revision"]
+            subprocess.run(package, check=True, stdout=subprocess.DEVNULL)
+
+            common = {
+                path.relative_to(ABI).as_posix(): path.read_bytes()
+                for directory in (ABI / "include", ABI / "IDL")
+                for path in directory.rglob("*")
+                if path.is_file() and path.suffix in (".h", ".hpp", ".txt")
+            }
+            common.update({
+                path.relative_to(root / "generated").as_posix(): path.read_bytes()
+                for path in (root / "generated/include/undos/syscalls").glob("*.h")
+            })
+            common["src/font_resource.cpp"] = (ABI / "src/font_resource.cpp").read_bytes()
+
+            userspace = dict(common)
+            userspace.pop("include/undos/abi_note.hpp")
+            userspace["include/userspace.h"] = (root / "generated/include/userspace.h").read_bytes()
+            userspace["src/abi_note.S"] = (ABI / "abi_note.S").read_bytes()
+            kernel = dict(common)
+            kernel.update({
+                path.relative_to(root / "generated").as_posix(): path.read_bytes()
+                for path in (root / "generated/kernel/syscalls").iterdir()
+                if path.is_file()
+            })
+
+            original = {}
+            for target, expected in (("userspace", userspace), ("kernel", kernel)):
+                archive_path = output / f"undos-abi-{target}.zip"
+                original[target] = archive_path.read_bytes()
+                with ZipFile(archive_path) as archive:
+                    self.assertEqual(len(archive.namelist()), len(set(archive.namelist())))
+                    self.assertEqual(set(archive.namelist()), set(expected) | {"abi-package.json"})
+                    self.assertEqual(json.loads(archive.read("abi-package.json")), {
+                        "schema_version": 1, "target": target,
+                        "version": "v-test", "revision": "test-revision",
+                    })
+                    for name, contents in expected.items():
+                        self.assertEqual(archive.read(name), contents, name)
+            subprocess.run(package, check=True, stdout=subprocess.DEVNULL)
+            for target in original:
+                self.assertEqual((output / f"undos-abi-{target}.zip").read_bytes(), original[target])
 
 
 if __name__ == "__main__":
