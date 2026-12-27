@@ -1,0 +1,222 @@
+/** Timeout value meaning "wait forever". */
+enum WaitTimeout {
+    Infinite = 0xFFFFFFFF,
+};
+
+/** Event creation flags. */
+flags EventFlags : uint32_t {
+    ManualReset;
+    InitialState;
+};
+
+/** Creates an anonymous event. The returned handle supports read, write and duplicate operations. */
+syscall V1 IPC CreateEvent [700] {
+    /** Combination of EventFlags. */
+    flags: IN flags<EventFlags>;
+    /** Handle to the new event. */
+    handle: OUT HANDLE;
+};
+
+/** Signals an event. Requires write access to the event handle. */
+syscall V1 IPC SetEvent [701] {
+    /** Event handle. */
+    handle: IN HANDLE;
+};
+
+/** Resets an event to non-signalled. Requires write access to the event handle. */
+syscall V1 IPC ResetEvent [702] {
+    /** Event handle. */
+    handle: IN HANDLE;
+};
+
+/** Blocks until a waitable handle is signalled. Requires read access; returns TIMEOUT on expiry. */
+syscall V1 IPC WaitForObject [703] {
+    /** Handle to wait on. */
+    handle: IN HANDLE;
+    /** Timeout in milliseconds; 0 polls, WaitTimeout_Infinite never expires. */
+    timeoutMs: IN c<uint32_t>;
+};
+
+/** Handle rights; bit positions match ProcessHandleTable::HandleAccess. */
+flags HandleAccess : uint32_t {
+    Read;
+    Write;
+    Execute;
+    Duplicate;
+    Close;
+    SetBasicInformation;
+    Rename;
+    Delete;
+};
+
+/** Creates a named section, or an anonymous section when name is empty. */
+syscall V1 IPC CreateSection [710] {
+    /** Section name; empty creates an anonymous section. */
+    name: IN string;
+    /** Section size in bytes; rounded up to a page. */
+    size: IN c<uint32_t>;
+    /** Access rights assigned to the new handle. Read is required. */
+    access: IN flags<HandleAccess>;
+    /** Handle to the new section. */
+    handle: OUT HANDLE;
+};
+
+/** Opens a named section with the requested handle access. */
+syscall V1 IPC OpenSection [711] {
+    /** Name of a section in \\Sections. */
+    name: IN string;
+    /** Access rights assigned to the new handle. Read is required. */
+    access: IN flags<HandleAccess>;
+    /** Handle to the opened section. */
+    handle: OUT HANDLE;
+};
+
+/** Maps a section into the calling process. Write protection requires Write access. */
+syscall V1 IPC MapSection [712] {
+    /** Section handle. */
+    handle: IN HANDLE;
+    /** Read-only or read-write page protection. */
+    protect: IN enum<MemoryProtectFlags>;
+    /** Base address of the mapping. */
+    address: OUT c<uintptr_t>;
+    /** Rounded mapping size in bytes. */
+    size: OUT c<uint32_t>;
+};
+
+/** Unmaps a section mapping by its exact base address. */
+syscall V1 IPC UnmapSection [713] {
+    /** Base address returned by MapSection. */
+    address: IN c<uintptr_t>;
+};
+
+enum PortMessageTypeV1 {
+    ConnectionRequest = 0,
+    Request = 1,
+    Datagram = 2,
+    Reply = 3,
+    ConnectionClosed = 4,
+};
+
+struct PortMessageHeaderV1 {
+    type: enum<PortMessageTypeV1>;
+    messageId: c<uint32_t>;
+    requestId: c<uint32_t>;
+    status: c<uint32_t>;
+    connectionHandle: c<uint32_t>;
+    payloadSize: c<uint32_t>;
+    handleCount: c<uint32_t>;
+    handles: array<c<uint32_t>, 4>;
+    handleAccess: array<flags<HandleAccess>, 4>;
+};
+
+/** Creates a named server port in \\Ports. */
+syscall V1 IPC CreatePort [720] {
+    /** Port name. */
+    name: IN string;
+    /** Handle to the server port. */
+    handle: OUT HANDLE;
+};
+
+/** Requests a connection and waits for the server to accept or reject it. */
+syscall V1 IPC ConnectPort [721] {
+    /** Name of a server port in \\Ports. */
+    name: IN string;
+    /** Connection request payload. */
+    payload: IN buffer<c<uint8_t>>;
+    /** Timeout in milliseconds; 0 polls, WaitTimeout_Infinite never expires. */
+    timeoutMs: IN c<uint32_t>;
+    /** Accept or reject response header. */
+    replyHeader: OUT struct<PortMessageHeaderV1>;
+    /** Accept or reject response payload. */
+    replyPayload: OUT buffer<c<uint8_t>>;
+};
+
+/** Sends an asynchronous datagram on a connected port connection. */
+syscall V1 IPC SendPortMessage [722] {
+    /** Port connection handle. */
+    connection: IN HANDLE;
+    /** Message metadata, including handle transfers. */
+    header: IN struct<PortMessageHeaderV1>;
+    /** Datagram payload. */
+    payload: IN buffer<c<uint8_t>>;
+};
+
+/** Receives a connection request, request, datagram or close notice. */
+syscall V1 IPC ReceivePortMessage [723] {
+    /** Server port or client connection handle. */
+    handle: IN HANDLE;
+    /** Timeout in milliseconds; 0 polls, WaitTimeout_Infinite never expires. */
+    timeoutMs: IN c<uint32_t>;
+    /** Received message metadata. */
+    header: OUT struct<PortMessageHeaderV1>;
+    /** Received payload. */
+    payload: OUT buffer<c<uint8_t>>;
+};
+
+/** Sends a request and waits for its matching reply. */
+syscall V1 IPC CallPort [724] {
+    /** Client port connection handle. */
+    connection: IN HANDLE;
+    /** Request metadata, including handle transfers. */
+    header: IN struct<PortMessageHeaderV1>;
+    /** Request payload. */
+    payload: IN buffer<c<uint8_t>>;
+    /** Timeout in milliseconds; 0 polls, WaitTimeout_Infinite never expires. */
+    timeoutMs: IN c<uint32_t>;
+    /** Reply metadata. */
+    replyHeader: OUT struct<PortMessageHeaderV1>;
+    /** Reply payload. */
+    replyPayload: OUT buffer<c<uint8_t>>;
+};
+
+/** Replies to an outstanding request received on a port. */
+syscall V1 IPC ReplyPort [725] {
+    /** Server-side connection handle. */
+    connection: IN HANDLE;
+    /** Message id returned for a Request message. */
+    messageId: IN c<uint32_t>;
+    /** Reply metadata, including handle transfers. */
+    header: IN struct<PortMessageHeaderV1>;
+    /** Reply payload. */
+    payload: IN buffer<c<uint8_t>>;
+};
+
+/** Accepts a pending connection request and returns the server-side connection handle. */
+syscall V1 IPC AcceptPortConnection [726] {
+    /** Server port handle. */
+    port: IN HANDLE;
+    /** Request id from a ConnectionRequest message. */
+    requestId: IN c<uint32_t>;
+    /** Accept response metadata, including handle transfers. */
+    replyHeader: IN struct<PortMessageHeaderV1>;
+    /** Accept response payload. */
+    payload: IN buffer<c<uint8_t>>;
+    /** New server-side connection handle. */
+    connection: OUT HANDLE;
+};
+
+/** Rejects a pending connection request with a status and payload. */
+syscall V1 IPC RejectPortConnection [727] {
+    /** Server port handle. */
+    port: IN HANDLE;
+    /** Request id from a ConnectionRequest message. */
+    requestId: IN c<uint32_t>;
+    /** Status returned to the connecting client. */
+    status: IN c<uint32_t>;
+    /** Rejection payload. */
+    payload: IN buffer<c<uint8_t>>;
+};
+
+/** Duplicates a handle from one process into another with narrowed access. */
+syscall V1 IPC DuplicateHandle [730] {
+    /** Process that owns the source handle. */
+    sourceProcess: IN HANDLE;
+    /** Handle to duplicate; requires Duplicate access. */
+    sourceHandle: IN HANDLE;
+    /** Process that receives the new handle. */
+    targetProcess: IN HANDLE;
+    /** Access requested for the new handle; must be a subset of source access. */
+    access: IN flags<HandleAccess>;
+    /** New handle in the target process. */
+    handle: OUT HANDLE;
+};

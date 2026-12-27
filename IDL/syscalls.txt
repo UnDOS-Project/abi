@@ -1,0 +1,462 @@
+// The GFX (GDI-style) syscall group (300-399) lives in its own IDL file and
+// is pulled in here so both groups end up in a single generated dispatch
+// table (see kernel/src/gfx/gfx_management.cpp and kernel/src/syscalls/GFX.cpp).
+include "gfxsyscall.txt";
+include "usersyscall.txt";
+include "abisyscall.txt";
+include "netsyscall.txt";
+include "ipcsyscall.txt";
+
+
+// Large, variable-length buffers (file I/O, draw command lists, IPC
+// messages, ...) use buffer<T>: the pointer+length is validated once and
+// then mapped directly, avoiding a copy and the RAM pressure it would cause.
+
+include "iosyscall.txt";
+
+/** Opaque 32-bit process-local object handle, not a pointer or a stream index.
+ * Zero is a valid handle. Passing a handle to another process requires an
+ * explicit inheritance or duplication operation; its numeric value may change.
+ * Syscall status determines whether an output handle is valid. */
+using HANDLE = c<uintptr_t>;
+
+enum SyscallReturnCode {
+    OKAY = 0,
+    UNKNOWN = 0xFFFFFFFF,
+    INVALID_SIZE = 0xFFFFFFFE,
+    OUT_OF_MEMORY = 0xFFFFFFFD,
+    INVALID_ADDRESS = 0xFFFFFFFC,
+    INVALID_ARGUMENT = 0xFFFFFFFB,
+    UNSUPPORTED = 0xFFFFFFFA,
+    TIMEOUT = 0xFFFFFFF9,
+    RETRY = 0xFFFFFFF8,
+    /** The requested object or file does not exist. */
+    NOT_FOUND = 0xFFFFFFF7,
+    ALREADY_EXISTS = 0xFFFFFFF6,
+    ACCESS_DENIED = 0xFFFFFFF5,
+    RESOURCE_CONFLICT = 0xFFFFFFF4,
+
+};
+
+/** Flags controlling how a new process is created. */
+enum ProcessFlags {
+    /** No special behavior. */
+    None        = 0,
+    /** The child process is detached from its parent (no notification on exit). */
+    Detached    = 1,
+    /** The child process inherits the parent's environment variables. */
+    InheritEnv  = 2,
+};
+
+syscall V1 DEBUG Print [100] {
+    message: IN string;
+};
+
+/** Reads a non-destructive portion of the currently retained kernel log.
+ * startByte is relative to the beginning of that call's retained log.
+ * Each call writes at most 256 bytes and accepts a capacity of
+ * at most 73472 bytes. Zero capacity queries the total byte count;
+ * an offset at or beyond the end reads zero bytes. Each call captures its own
+ * cut: eviction can shift later offsets. A busy store returns RETRY.
+ * Any process may call this API. */
+syscall V1 DEBUG GetKernelLogSnapshot [101] {
+    /** Byte offset into the current retained log. */
+    startByte: IN c<uint32_t>;
+    /** Binary record bytes, including embedded NULs and CRLF endings. */
+    data: OUT buffer<c<uint8_t>>;
+    /** Complete snapshot size at this call's cut. */
+    requiredBytes: OUT c<uint32_t>;
+};
+
+/**
+ * Creates a new process from the executable at `path`. Waits only for loader
+ * mapping/dependency/relocation completion, not constructors or child exit.
+ * There is no timeout: the bounded loader must signal readiness or exit on
+ * failure, so failure never leaves a running child without an owned handle.
+ * On failure no process handle is returned.
+ * Successful handles may be closed immediately without terminating the child.
+ */
+syscall V1 PROC CreateProcess [200] {
+    /** Nonempty executable path, at most 255 bytes; becomes argv[0] verbatim. */
+    path: IN string;
+    /** At most 1023 bytes, split on ASCII whitespace outside double quotes.
+     * Quotes are removed, adjacent fragments concatenate, "" is an empty arg.
+     * Backslashes are literal; unmatched quotes/NULs reject. Max argc is 32. */
+    argument: IN string;
+    /** Only ProcessFlags_None (zero) is supported; all other flags reject. */
+    flags: IN c<uint32_t>;
+    /** Caller-local handles to transfer, in startup-list order. */
+    launchHandles: IN buffer<c<uint32_t>>;
+    /** Handle to the new process (waitable with WaitProcess). */
+    handle: OUT HANDLE;
+};
+
+/** Retrieves information about a running or exited process. */
+syscall V1 PROC GetInfo [201] {
+    /** Process ID to query. */
+    pid: IN c<uint32_t>;
+    /** Command line the process was started with (query-length-then-fill). */
+    commandLine: OUT string;
+    /** Exit code of the process, if it has exited. */
+    exitCode: OUT c<uint32_t>;
+};
+
+/** Availability bits returned in TaskSnapshotHeaderV1.validity and record validity fields. */
+flags TaskMetricValidity : uint32_t {
+    Cpu;
+    Memory;
+};
+
+/** Process state captured from the process directory. */
+enum TaskProcessState {
+    Running = 0,
+    Terminated = 1,
+};
+
+/** Reason CPU counters are unavailable; zero means available. */
+enum TaskCpuUnavailableReason {
+    CpuAvailable = 0,
+    CpuClockUnavailable = 1,
+    CpuCounterDiscontinuity = 2,
+    CpuTopologyUnsupported = 3,
+};
+
+/** Reason physical-memory ownership totals are unavailable; zero means available. */
+enum TaskMemoryUnavailableReason {
+    MemoryAvailable = 0,
+    MemoryManagerUninitialized = 1,
+    MemoryOwnershipUnavailable = 2,
+    MemorySharedOwnershipUnsupported = 3,
+};
+
+/** Fixed-width metadata for one coherent task-manager collection. */
+struct TaskSnapshotHeaderV1 {
+    /** ABI record version. */
+    version: c<uint32_t>;
+    /** CPU accounting epoch; CPU deltas require the same epoch. */
+    counterEpoch: c<uint64_t>;
+    /** Aggregate serviced PIT0 ticks at capture time; the V1 field name is retained. */
+    sampleCycles: c<uint64_t>;
+    /** Rounded PIT0 interrupt frequency (100 Hz); exact rate is 1193182/11931 Hz. */
+    clockHz: c<uint32_t>;
+    /** Quantization in ticks: one when available, zero otherwise. */
+    clockResolutionCycles: c<uint32_t>;
+    /** TaskMetricValidity bits independently describe CPU and memory data. */
+    validity: c<uint32_t>;
+    /** TaskCpuUnavailableReason value; zero means available. */
+    cpuReason: c<uint32_t>;
+    /** TaskMemoryUnavailableReason value; zero means available. */
+    memoryReason: c<uint32_t>;
+    /** Firmware-reported OS-usable physical RAM, in bytes. */
+    physicalTotalBytes: c<uint64_t>;
+    /** Allocated or reserved OS-usable physical RAM, in bytes. */
+    physicalUsedBytes: c<uint64_t>;
+    /** Allocatable OS-usable physical RAM, in bytes. */
+    physicalFreeBytes: c<uint64_t>;
+    /** System/reserved RAM after subtracting exported process-owned frames, in bytes. */
+    systemPhysicalBytes: c<uint64_t>;
+    /** OS-usable RAM outside the represented allocator range, in bytes. */
+    unmanagedPhysicalBytes: c<uint64_t>;
+};
+
+/** One online CPU's cumulative serviced PIT0 tick counters. */
+struct TaskCpuRecordV1 {
+    /** Stable logical CPU identity from the online scheduler context. */
+    cpuId: c<uint32_t>;
+    /** TaskMetricValidity bits for this CPU record. */
+    validity: c<uint32_t>;
+    /** Total serviced PIT0 ticks; not oscillator cycles or reconstructed wall time. */
+    totalCycles: c<uint64_t>;
+    /** Ticks interrupting the scheduler's exact idle thread. */
+    idleCycles: c<uint64_t>;
+    /** Ticks interrupting kernel work not charged to a process. */
+    systemCycles: c<uint64_t>;
+};
+
+/** One process-directory member and its cumulative accounting. */
+struct TaskProcessRecordV1 {
+    /** Monotonic boot-lifetime process ID; not a process-local handle. */
+    pid: c<uint32_t>;
+    /** Monotonic boot-lifetime incarnation used with PID as sample identity. */
+    incarnation: c<uint64_t>;
+    /** TaskProcessState value captured with this record. */
+    state: c<uint32_t>;
+    /** TaskMetricValidity bits independently describe CPU and memory data. */
+    validity: c<uint32_t>;
+    /** Cumulative serviced PIT0 ticks, including synchronous process kernel work. */
+    cpuCycles: c<uint64_t>;
+    /** Unique owned allocated user-frame bytes, excluding shared kernel mappings. */
+    physicalBytes: c<uint64_t>;
+    /** Byte offset into the packed names buffer. */
+    nameOffset: c<uint32_t>;
+    /** Name length in bytes including the terminating NUL. */
+    nameBytes: c<uint32_t>;
+};
+
+/**
+ * Captures a coherent task-manager sample. Query with queryOnly=1 and zero
+ * capacities, then allocate exact output buffers and fill with queryOnly=0.
+ * Insufficient fill capacity returns INVALID_SIZE with required counts and
+ * zero written counts, without writing records. Names are packed NUL-terminated
+ * bytes. Metric capability failures are reported in header validity/reason
+ * fields; they do not turn unavailable metrics into valid zero values.
+ */
+syscall V1 PROC GetTaskSnapshot [209] {
+    /** Exactly 0 for fill or 1 for a capacity query. */
+    queryOnly: IN c<uint32_t>;
+    /** Output CPU records; length is a record count. */
+    cpus: OUT buffer<struct<TaskCpuRecordV1>>;
+    /** Output process records; length is a record count. */
+    processes: OUT buffer<struct<TaskProcessRecordV1>>;
+    /** Packed process names; length is bytes including each NUL. */
+    names: OUT buffer<c<uint8_t>>;
+    /** Coherent headers and metric validity. */
+    header: OUT struct<TaskSnapshotHeaderV1>;
+    /** Required CPU record capacity. */
+    requiredCpus: OUT c<uint32_t>;
+    /** Required process record capacity. */
+    requiredProcesses: OUT c<uint32_t>;
+    /** Required name-buffer capacity in bytes. */
+    requiredNameBytes: OUT c<uint32_t>;
+    /** CPU records written; zero on query or failed fill. */
+    writtenCpus: OUT c<uint32_t>;
+    /** Process records written; zero on query or failed fill. */
+    writtenProcesses: OUT c<uint32_t>;
+    /** Name-buffer bytes written; zero on query or failed fill. */
+    writtenNameBytes: OUT c<uint32_t>;
+};
+
+/** Terminates the current process with the given return code. */
+syscall V1 PROC Exit [202] {
+    /** Return code to report to the parent process. */
+    exitCode: IN c<uint32_t>;
+};
+
+/** Starts a new user thread in the current process. It begins at `entry`
+ * on a fresh stack of `stackSize` bytes (0 = 64 KiB), with `parameter` as its
+ * only cdecl argument and a zero return address: the entry must end with
+ * ExitThread. The handle is waitable and is signalled when the thread exits. */
+syscall V1 PROC CreateThread [208] {
+    /** User-mode start address. */
+    entry: IN c<uintptr_t>;
+    /** Value passed as the first stack argument. */
+    parameter: IN c<uintptr_t>;
+    /** Stack size in bytes, rounded up to pages; 0 selects the default. */
+    stackSize: IN c<uint32_t>;
+    /** Handle to the new thread. */
+    handle: OUT HANDLE;
+    /** Kernel thread id. */
+    threadId: OUT c<uint32_t>;
+};
+
+/** Ends the calling thread. The last thread to exit ends the process with
+ * the same code. When the process is exiting (PROC Exit from any thread),
+ * every other thread is retired the next time it enters or leaves the kernel
+ * or is preempted, and alertable waits return early. */
+syscall V1 PROC ExitThread [214] {
+    /** Thread exit code. */
+    exitCode: IN c<uint32_t>;
+};
+
+/** Reads a thread's exit code; fails with WOULD_BLOCK while it still runs. */
+syscall V1 PROC GetExitCodeThread [215] {
+    /** Thread handle from CreateThread. */
+    handle: IN HANDLE;
+    /** Exit code once the thread has exited. */
+    exitCode: OUT c<uint32_t>;
+};
+
+/** Returns the calling thread's id (the same id CreateThread reports). */
+syscall V1 PROC GetCurrentThreadId [217] {
+    /** Kernel thread id. */
+    threadId: OUT c<uint32_t>;
+};
+
+/** Milliseconds since boot from the kernel system clock; wraps at 2^32 ms like Win32 GetTickCount. Same clock as message time and wait timeouts. */
+syscall V1 PROC GetTickCount [218] {
+    /** Milliseconds since boot. */
+    milliseconds: OUT c<uint32_t>;
+};
+
+/** Blocks until a process exits and returns its exit code. Returns TIMEOUT on expiry. */
+syscall V1 PROC WaitProcess [204] {
+    /** Process handle from CreateProcess. */
+    handle: IN HANDLE;
+    /** Timeout in milliseconds; 0 polls, WaitTimeout_Infinite never expires. */
+    timeoutMs: IN c<uint32_t>;
+    /** Exit code of the process. */
+    exitCode: OUT c<uint32_t>;
+};
+
+/** Memory protection bit flags, mirrors kernel::vmm::ProtectFlags. */
+enum MemoryProtectFlags {
+    /** No access. */
+    None       = 0,
+    /** Page is readable. */
+    Read       = 1,
+    /** Page is writable. */
+    Write      = 2,
+    /** Page is executable. */
+    Execute    = 4,
+};
+
+/** Allocates zeroed pages, rounding size up to 4096. Read is required; unknown
+ * flags and no-access/write-only mappings reject. i386 does not enforce NX. */
+syscall V1 MEM AllocatePages [210] {
+    /** Number of bytes to allocate (rounded up to a page boundary). */
+    size: IN c<uint32_t>;
+    /** Protection to apply to the newly allocated pages. */
+    flags: IN enum<MemoryProtectFlags>;
+    /** Base address of the allocated region. */
+    address: OUT c<uintptr_t>;
+};
+
+/** Frees a whole eager anonymous region; base must be page aligned and size,
+ * rounded up to 4096, must equal the region size. No partial frees or aliases. */
+syscall V1 MEM FreePages [211] {
+    /** Base address of the region to free. */
+    address: IN c<uintptr_t>;
+    /** Size in bytes of the region to free. */
+    size: IN c<uint32_t>;
+};
+
+/** Reserved: currently rejects with INVALID_ARGUMENT (no partial VAD updates). */
+syscall V1 MEM Protect [212] {
+    /** Base address of the region to reprotect. */
+    address: IN c<uintptr_t>;
+    /** Size in bytes of the region to reprotect. */
+    size: IN c<uint32_t>;
+    /** New protection to apply. */
+    flags: IN enum<MemoryProtectFlags>;
+};
+
+/** Maps zeroed anonymous user pages at a page-aligned address selected by the
+ * caller. Read is required; unknown flags and no-access/write-only mappings
+ * reject. i386 does not enforce NX. */
+syscall V1 MEM MapFixedPages [213] {
+    address: IN c<uintptr_t>;
+    size: IN c<uint32_t>;
+    flags: IN enum<MemoryProtectFlags>;
+};
+
+
+/** Identifies one of the calling process's standard streams. */
+enum StdHandleSelector {
+    Stdin = 0,
+    Stdout = 1,
+    Stderr = 2,
+};
+
+enum TtySetAction {
+    Now = 0,
+    Drain = 1,
+    Flush = 2,
+};
+
+/** Creates a paired virtual TTY returning source and sink handles. */
+syscall V1 TTY Create [250] {
+    sourceHandle: OUT HANDLE;
+    sinkHandle: OUT HANDLE;
+};
+
+/** Sets TTY configuration flags and window dimensions. */
+syscall V1 TTY SetConfig [251] {
+    handle: IN HANDLE;
+    action: IN enum<TtySetAction>;
+    inputFlags: IN c<uint32_t>;
+    outputFlags: IN c<uint32_t>;
+    controlFlags: IN c<uint32_t>;
+    localFlags: IN c<uint32_t>;
+    inputSpeed: IN c<uint32_t>;
+    outputSpeed: IN c<uint32_t>;
+    rows: IN c<uint16_t>;
+    cols: IN c<uint16_t>;
+    eofChar: IN c<uint8_t>;
+    eolChar: IN c<uint8_t>;
+    eraseChar: IN c<uint8_t>;
+    killChar: IN c<uint8_t>;
+    intrChar: IN c<uint8_t>;
+    quitChar: IN c<uint8_t>;
+    startChar: IN c<uint8_t>;
+    stopChar: IN c<uint8_t>;
+    minBytes: IN c<uint8_t>;
+    readTimeout: IN c<uint8_t>;
+};
+
+/** Retrieves TTY configuration flags and window dimensions. */
+syscall V1 TTY GetConfig [252] {
+    handle: IN HANDLE;
+    inputFlags: OUT c<uint32_t>;
+    outputFlags: OUT c<uint32_t>;
+    controlFlags: OUT c<uint32_t>;
+    localFlags: OUT c<uint32_t>;
+    inputSpeed: OUT c<uint32_t>;
+    outputSpeed: OUT c<uint32_t>;
+    rows: OUT c<uint16_t>;
+    cols: OUT c<uint16_t>;
+    eofChar: OUT c<uint8_t>;
+    eolChar: OUT c<uint8_t>;
+    eraseChar: OUT c<uint8_t>;
+    killChar: OUT c<uint8_t>;
+    intrChar: OUT c<uint8_t>;
+    quitChar: OUT c<uint8_t>;
+    startChar: OUT c<uint8_t>;
+    stopChar: OUT c<uint8_t>;
+    minBytes: OUT c<uint8_t>;
+    readTimeout: OUT c<uint8_t>;
+};
+
+/** Creates a separately owned blocking reader for a TTY sink. */
+syscall V1 TTY CreateReader [253] {
+    sinkHandle: IN HANDLE;
+    readerHandle: OUT HANDLE;
+};
+
+/** Creates a TTY and attaches it to an open device handle. */
+syscall V1 TTY AttachDevice [254] {
+    /** Read/write handle opened for the device to which the TTY is attached. */
+    deviceHandle: IN HANDLE;
+    /** Device-side source endpoint, kept open for the lifetime of the TTY. */
+    sourceHandle: OUT HANDLE;
+    /** Process-side sink endpoint used for terminal input and output. */
+    sinkHandle: OUT HANDLE;
+};
+
+// region POWER
+//
+// =====================================================
+//  System power (POWER)
+//  Syscalls 600–699
+// =====================================================
+//
+// FUTURE CHECK POINT: UnDOS has no security model yet, so any process may
+// call these. A privilege check belongs in the kernel handlers once it does.
+
+/** How the machine is shut down. */
+enum ShutdownAction {
+    PowerOff = 0,
+    Reboot   = 1,
+};
+
+/** Target system power state. */
+enum SystemPowerState {
+    /** Running; requesting it is a no-op. */
+    Working = 0,
+    /** Suspend to RAM through the firmware (APM). */
+    Suspend = 1,
+};
+
+/** Suspends the devices, then powers the machine off or resets it. Returns
+ * only on failure (UNSUPPORTED when power-off has no firmware support). */
+syscall V1 POWER ShutdownSystem [600] {
+    action: IN enum<ShutdownAction>;
+};
+
+/** Suspends every device and the machine; returns after resume. UNSUPPORTED,
+ * with nothing suspended, when a running driver lacks suspend support or no
+ * firmware back end is registered. RETRY while another transition runs. */
+syscall V1 POWER SetSystemPowerState [601] {
+    state: IN enum<SystemPowerState>;
+};
+
+// endregion

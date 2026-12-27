@@ -1,0 +1,346 @@
+flags FileOpenMode : uint32_t {
+    Read;
+    Write;
+    Append;
+    Create;
+    Truncate;
+    Exclusive;
+    SetBasicInformation;
+    Rename;
+    Duplicate;
+    Delete;
+    CreateDirectory;
+    Mount;
+};
+
+syscall V1 IO Open [220] {
+    /** Path to the object to open. */
+    path: IN string;
+    /** Filesystem file creation uses Write|Create; Exclusive rejects existing
+     * names. Write|CreateDirectory creates a new directory and fails if it
+     * exists. Add Read, SetBasicInformation, Rename or Delete as needed.
+     * The native FAT driver supports sequential writes only on newly created
+     * files. Append and Truncate remain unsupported. */
+    mode: IN flags<FileOpenMode>;
+    /** Handle to receive the opened object. */
+    handle: OUT HANDLE;
+};
+
+syscall V1 IO Close [221] {
+    /** Open handle to close. */
+    handle: IN HANDLE;
+};
+
+/** Reads data from an open object handle into `data`. */
+syscall V1 IO Read [222] {
+    /** Open handle to read from. */
+    handle: IN HANDLE;
+    /** Buffer that receives the data read. */
+    data: OUT buffer<c<uint8_t>>;
+};
+
+/** Writes bytes to an open object handle and reports short writes. */
+syscall V1 IO Write [223] {
+    /** Open handle with write access. */
+    handle: IN HANDLE;
+    /** Bytes to write. The dispatcher rejects lengths above
+     * UNDOS_MAX_MAPPED_BUFFER_SIZE (64 MiB) with INVALID_SIZE; the target may
+     * accept fewer bytes. Use null with length zero for an empty write. */
+    data: IN buffer<c<uint8_t>>;
+    /** Actual bytes accepted, at most dataLength. Zero on handler failure;
+     * undefined if dispatcher validation rejects the call before the handler. */
+    transferred: OUT c<uint32_t>;
+};
+
+enum FileSeekOrigin {
+    Start = 0,
+    Current = 1,
+    End = 2,
+};
+
+/** Moves a regular VFS file cursor. The resulting position is an unsigned
+ * 64-bit absolute byte offset; invalid arithmetic does not move the cursor.
+ * A position beyond EOF is valid and does not change the file size. */
+syscall V1 IO Seek [225] {
+    handle: IN HANDLE;
+    offset: IN c<int64_t>;
+    origin: IN enum<FileSeekOrigin>;
+    position: OUT c<uint64_t>;
+};
+
+/** Returns the current absolute byte offset of a regular VFS file cursor. */
+syscall V1 IO Tell [226] {
+    handle: IN HANDLE;
+    position: OUT c<uint64_t>;
+};
+
+/** Sets a regular VFS file's absolute end boundary. The end offset is
+ * zero-based and names the byte immediately after the last valid byte.
+ * The cursor does not move. Extension does not imply sparse storage. */
+syscall V1 IO SetEndOfFileByHandle [228] {
+    handle: IN HANDLE;
+    endOfFile: IN c<uint64_t>;
+};
+
+/** File or directory information. Attributes use the FAT attribute bits:
+ * read-only=1, hidden=2, system=4, directory=16, archive=32.
+ * Times are packed FAT/DOS stamps, (date << 16) | time, local time with 2 s
+ * resolution; 0 means unknown. lastAccessTime only carries a date.
+ * Long filenames are not supplied by this interface. */
+struct FileInformation {
+    size: c<uint64_t>;
+    attributes: c<uint32_t>;
+    creationTime: c<uint32_t>;
+    lastAccessTime: c<uint32_t>;
+    lastWriteTime: c<uint32_t>;
+};
+
+/** Enumerates one directory entry by zero-based index, excluding . and ...
+ * Requires a readable directory handle. found=0 means end of directory.
+ * name uses query-length-then-fill, including its terminating NUL.
+ * Indices are not snapshots: restart enumeration after a mutation.
+ * On insufficient capacity returns INVALID_SIZE without truncation. */
+syscall V1 IO ReadDirectory [227] {
+    handle: IN HANDLE;
+    index: IN c<uint32_t>;
+    name: OUT string;
+    information: OUT struct<FileInformation>;
+    found: OUT c<uint32_t>;
+};
+
+/** Returns information for an open VFS file/directory handle with read access. */
+syscall V1 IO GetFileInformation [229] {
+    handle: IN HANDLE;
+    information: OUT struct<FileInformation>;
+};
+
+flags FileMoveFlags : uint32_t {
+    ReplaceExisting;
+};
+
+/** Moves an open file or directory into an open directory on the same mount.
+ * Both handles require Rename access. newName is one path component.
+ * Replacement is optional and may return UNSUPPORTED. Device failures can
+ * leave an uncertain outcome; no crash consistency is promised. */
+syscall V1 IO MoveFile [231] {
+    sourceFile: IN HANDLE;
+    destinationDirectory: IN HANDLE;
+    newName: IN string;
+    flags: IN flags<FileMoveFlags>;
+};
+
+flags FileBasicField : uint32_t {
+    Attributes;
+    CreationTime;
+    LastAccessTime;
+    LastWriteTime;
+};
+
+/** Timestamps are 100 ns intervals since 1601-01-01. The field mask selects
+ * which fields to change; zero is a value, not a request to leave a field
+ * unchanged. A filesystem can reject values it cannot represent. */
+struct BasicFileInformation {
+    attributes: c<uint32_t>;
+    creationTime: c<uint64_t>;
+    lastAccessTime: c<uint64_t>;
+    lastWriteTime: c<uint64_t>;
+};
+
+/** Updates selected fields of an open file or directory. The handle requires
+ * SetBasicInformation access. Unsupported fields fail explicitly. */
+syscall V1 IO SetBasicFileInformationByHandle [241] {
+    handle: IN HANDLE;
+    fields: IN flags<FileBasicField>;
+    information: IN struct<BasicFileInformation>;
+};
+
+/** Immediately unlinks an open file or empty directory. The handle requires
+ * Delete access. Other opens of the entry or its descendants block deletion.
+ * The handle and its duplicates cannot perform I/O after deletion; close them.
+ * Device errors may leave the outcome uncertain and invalidate the handle.
+ * FAT short names are required; roots and recursive deletion are unsupported. */
+syscall V1 IO DeleteFileByHandle [232] {
+    handle: IN HANDLE;
+};
+
+/** Enumerates mounted volumes by zero-based index, in mount order.
+ * Internal mounts (names starting with "//") are skipped. found=0 means end.
+ * mountPoint uses query-length-then-fill, including its terminating NUL. */
+syscall V1 IO QueryMount [237] {
+    index: IN c<uint32_t>;
+    mountPoint: OUT string;
+    found: OUT c<uint32_t>;
+};
+
+flags VolumeFlags : uint32_t {
+    ReadOnly;
+    CasePreserved;
+};
+
+/** Returns information for an open Read|Mount handle. path, label and
+ * fileSystem use query-length-then-fill, including the terminating NUL.
+ * MEDIA_CHANGED means the mount is no longer valid. */
+syscall V1 IO GetVolumeInformation [238] {
+    handle: IN HANDLE;
+    path: OUT string;
+    label: OUT string;
+    fileSystem: OUT string;
+    serialNumber: OUT c<uint32_t>;
+    maxComponentLength: OUT c<uint32_t>;
+    flags: OUT flags<VolumeFlags>;
+};
+
+/** Syncs a writable file or a readable mount handle. A mount handle syncs
+ * the whole filesystem. MEDIA_CHANGED means the medium or mount is gone. */
+syscall V1 IO Sync [239] {
+    /** File handle with write access, or mount handle with read access. */
+    handle: IN HANDLE;
+};
+
+/** Device control codes understood by IO Control. */
+enum IoControlCode {
+    /** Display: output is struct<IoctlDisplayMode>. */
+    DisplayQueryMode = 0x0100,
+    /** Pointer: input is struct<IoctlMouseConfig>. */
+    MouseConfigure   = 0x0200,
+    /** Gamepad: output is struct<IoctlGamepadState>. */
+    GamepadReadState = 0x0300,
+    /** Gamepad: output is struct<IoctlGamepadCaps>. */
+    GamepadQueryCaps = 0x0301,
+    /** Battery: output is struct<IoctlBatteryInformation>. */
+    BatteryQueryInformation = 0x0400,
+    /** Battery or AC: input is optional struct<IoctlBatteryWait>, output is
+     * struct<IoctlBatteryStatus>. With a wait input the call blocks until the
+     * status sequence differs from `sequence` or `timeoutMs` passes. */
+    BatteryQueryStatus = 0x0401,
+    /** Battery: output is c<uint32_t>, changes when the battery is swapped;
+     * 0 means no battery. */
+    BatteryQueryTag = 0x0402,
+    /** Serial: input is struct<IoctlSerialConfig>. */
+    SerialConfigure = 0x0500,
+    /** Audio: input is struct<IoctlAudioFormat>. Stops playback, then sets
+     * the format used by later Write calls. */
+    AudioSetFormat = 0x0600,
+    /** Audio: output is struct<IoctlAudioFormat>. */
+    AudioQueryFormat = 0x0601,
+    /** Audio: no input or output. Stops playback and drops queued PCM. */
+    AudioStop = 0x0602,
+};
+
+flags BatteryStatusFlags : uint32_t {
+    AcOnline;
+    Charging;
+    Discharging;
+    Critical;
+    Low;
+    NoBattery;
+};
+
+struct IoctlBatteryWait {
+    /** Sequence from a previous IoctlBatteryStatus. */
+    sequence: c<uint32_t>;
+    /** Upper bound on the wait in milliseconds; 0 returns immediately. */
+    timeoutMs: c<uint32_t>;
+};
+
+struct IoctlBatteryStatus {
+    /** BatteryStatusFlags bits. */
+    flags: c<uint32_t>;
+    /** Charge 0-100, or 0xFFFFFFFF when unknown. */
+    percent: c<uint32_t>;
+    /** Remaining time in minutes, or 0xFFFFFFFF when unknown. */
+    minutesRemaining: c<uint32_t>;
+    /** Bumped every time any reported field changes. */
+    sequence: c<uint32_t>;
+};
+
+struct IoctlBatteryInformation {
+    /** Battery index reported by the firmware (0-based). */
+    index: c<uint32_t>;
+    /** APM version, major * 100 + minor. */
+    firmwareVersion: c<uint32_t>;
+};
+
+struct IoctlDisplayMode {
+    width: c<uint32_t>;
+    height: c<uint32_t>;
+    bpp: c<uint32_t>;
+    pitch: c<uint32_t>;
+};
+
+struct IoctlMouseConfig {
+    /** Non-zero enables data reporting, zero disables it. */
+    enable: c<uint32_t>;
+    /** Sample rate in reports per second (10-200), 0 keeps the current rate. */
+    sampleRate: c<uint32_t>;
+};
+
+struct IoctlSerialConfig {
+    baud: c<uint32_t>;
+    dataBits: c<uint8_t>;
+    stopBits: c<uint8_t>;
+    parity: c<uint8_t>;
+};
+
+/** PCM format of an audio output device. Write data is interleaved
+ * little-endian frames; 8-bit samples are unsigned, 16-bit are signed. */
+struct IoctlAudioFormat {
+    /** Frames per second, for example 22050 or 44100. */
+    sampleRate: c<uint32_t>;
+    /** 1 (mono) or 2 (stereo). */
+    channels: c<uint16_t>;
+    /** 8 or 16. */
+    bits: c<uint16_t>;
+};
+
+/**
+ * Latest axis/button snapshot of one gamepad or analog joystick. Axes are
+ * normalized to -32767..32767 and centred on 0, independent of the device's
+ * native resolution, and are named after their HID Generic Desktop usages.
+ * The axes are spelled out one field at a time rather than as an array
+ * because the IDL only supports array fields inside syscall bodies.
+ */
+struct IoctlGamepadState {
+    /** Generic Desktop X. */
+    leftX: c<int16_t>;
+    /** Generic Desktop Y. */
+    leftY: c<int16_t>;
+    /** Generic Desktop Rx. */
+    rightX: c<int16_t>;
+    /** Generic Desktop Ry. */
+    rightY: c<int16_t>;
+    /** Generic Desktop Z. */
+    leftTrigger: c<int16_t>;
+    /** Generic Desktop Rz. */
+    rightTrigger: c<int16_t>;
+    /** Bit n is set while button n is down. */
+    buttons: c<uint32_t>;
+    /** D-pad / POV hat, each -1, 0 or +1. */
+    hatX: c<int8_t>;
+    hatY: c<int8_t>;
+    /** Increments on every sample, so a reader can tell it skipped one. */
+    sequence: c<uint32_t>;
+};
+
+/** Static capabilities of one gamepad or analog joystick. */
+struct IoctlGamepadCaps {
+    /** Number of axes the device actually reports. */
+    axisCount: c<uint32_t>;
+    /** Number of buttons the device actually reports. */
+    buttonCount: c<uint32_t>;
+    /** Non-zero when the device has a d-pad / POV hat. */
+    hasHat: c<uint32_t>;
+};
+
+/** Sends a control code to the device behind an open handle. */
+syscall V1 IO Control [224] {
+    /** Open handle to the device. */
+    handle: IN HANDLE;
+    /** One of IoControlCode. */
+    code: IN c<uint32_t>;
+    /** Code-specific input payload. */
+    input: IN buffer<c<uint8_t>>;
+    /** Code-specific output payload; receives the number of bytes written. */
+    output: OUT buffer<c<uint8_t>>;
+};
+

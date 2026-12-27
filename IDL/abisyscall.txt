@@ -1,0 +1,17 @@
+/** FPU capability reported by QueryFpu. */
+enum FpuCapability {
+    /** Native floating-point execution is not safely managed by the kernel. */
+    Unavailable = 0,
+    /** Detected x87 hardware with per-thread state preservation. */
+    Native = 1,
+    /** Reserved. Kernel x87 emulation is unsupported and never reported. */
+    Emulated = 2,
+};
+
+/** Reports usable hardware FPU support, not merely the presence of an x87 unit.
+ * Native is only valid when the kernel initializes and preserves each thread's
+ * FPU state. Emulated remains reserved and is never returned.
+ */
+syscall V1 ABI QueryFpu [207] {
+    capability: OUT enum<FpuCapability>;
+};
