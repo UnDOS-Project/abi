@@ -447,6 +447,21 @@ syscall V1 USER GetSystemPaletteUse [437] {
     use: OUT c<uint32_t>;
 };
 
+/** mode: 0 selects the default cursor, 1 selects a monochrome custom cursor,
+ * and 2 hides the pointer. Custom dimensions are 1..32, the hot spot must be
+ * inside the cursor, and each AND/XOR plane has WORD-aligned rows. Bits are
+ * stored most-significant first. Color cursors are not supported.
+ */
+syscall V1 USER SetCursorShape [438] {
+    mode:    IN c<uint32_t>;
+    hotX:    IN c<uint32_t>;
+    hotY:    IN c<uint32_t>;
+    width:   IN c<uint32_t>;
+    height:  IN c<uint32_t>;
+    andMask: IN buffer<c<uint8_t>>;
+    xorMask: IN buffer<c<uint8_t>>;
+};
+
 // Installs the system default font. Keeps its original number from the GFX
 // range so the userland ABI is unchanged.
 syscall V1 USER SetSystemFont [363] {
